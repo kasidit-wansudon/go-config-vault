@@ -1,0 +1,15 @@
+server:
+  port: 8080
+  auth_token: "change-me-in-production"
+
+backends:
+  - type: yaml
+    path: ./configs/
+
+namespaces:
+  app/production:
+    database_url: "mysql://prod:3306/app"
+    redis_url: "redis://prod-redis:6379"
+    jwt_secret: "MASKED"
+  app/staging:
+    database_url: "mysql://staging:3306/app"
