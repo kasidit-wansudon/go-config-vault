@@ -160,6 +160,8 @@ func yamlFile(t *testing.T, content string) (*YAML, string) {
 
 func TestYAMLKeepsWhatPeopleWrote(t *testing.T) {
 	y, file := yamlFile(t, `# Owned by the shop team.
+
+# Same as in nginx.conf.
 port: 8080 # behind nginx
 # Rotate in March.
 token: !secret old
@@ -180,6 +182,8 @@ unused: x
 	}
 	got, _ := os.ReadFile(file)
 	want := `# Owned by the shop team.
+
+# Same as in nginx.conf.
 port: "9090" # behind nginx
 # Rotate in March.
 token: !secret new
@@ -196,6 +200,28 @@ zone: mx
 	}
 }
 
+// An alias must keep its value when the one it points to changes or goes.
+func TestYAMLAliases(t *testing.T) {
+	const content = "main: &db !secret one\nreplica: *db # for reports\n"
+	for want, change := range map[string]func(*YAML) error{
+		"replica: !secret one # for reports\nmain: two\n": func(y *YAML) error {
+			return errors.Join(y.Delete(t.Context(), "app/production", "main"),
+				y.Set(t.Context(), Entry{Namespace: "app/production", Key: "main", Value: "two"}))
+		},
+		"main: two\nreplica: !secret one # for reports\n": func(y *YAML) error {
+			return y.Set(t.Context(), Entry{Namespace: "app/production", Key: "main", Value: "two"})
+		},
+	} {
+		y, file := yamlFile(t, content)
+		if err := change(y); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(file); string(got) != want {
+			t.Errorf("file is now\n%s\nwant\n%s", got, want)
+		}
+	}
+}
+
 func TestYAMLMistakesNameTheLine(t *testing.T) {
 	for content, want := range map[string]string{
 		"a: 1\nb: [1, 2]\n":  "line 2",
@@ -203,6 +229,7 @@ func TestYAMLMistakesNameTheLine(t *testing.T) {
 		"- a\n":              "line 1",
 		"a: 1\nb c: 2\n":     "line 2",
 		"a: 'x\n":            "production.yaml",
+		"a: 1\n---\nb: 2\n":  "one document",
 	} {
 		y, file := yamlFile(t, content)
 		if _, err := y.List(t.Context(), "app/production"); err == nil || !strings.Contains(err.Error(), want) {
@@ -217,9 +244,16 @@ func TestYAMLMistakesNameTheLine(t *testing.T) {
 		}
 	}
 	for _, content := range []string{"", "# later\n", "null\n", "{}\n"} {
-		y, _ := yamlFile(t, content)
+		y, file := yamlFile(t, content)
 		if list, err := y.List(t.Context(), "app/production"); err != nil || len(list) != 0 {
 			t.Errorf("%q: %v, %v", content, list, err)
+		}
+		err := y.Set(t.Context(), Entry{Namespace: "app/production", Key: "k", Value: "v"})
+		if list, listErr := y.List(t.Context(), "app/production"); errors.Join(err, listErr) != nil || len(list) != 1 {
+			t.Errorf("%q after Set: %v, %v, %v", content, list, err, listErr)
+		}
+		if now, _ := os.ReadFile(file); strings.HasPrefix(content, "#") && string(now) != "# later\n\nk: v\n" {
+			t.Errorf("%q became %q", content, now)
 		}
 	}
 }

@@ -76,7 +76,7 @@ written.
 | Backend | |
 |---|---|
 | `env` | `CFG__APP__PRODUCTION__DATABASE_URL` is `database_url` in `app/production`. Read-only, read at start. |
-| `yaml` | One file per namespace, `configs/app/production.yaml`. Changes through the API keep comments and order. |
+| `yaml` | One file per namespace, `configs/app/production.yaml`. Changes through the API keep comments and order; anchors and aliases are written out. |
 | `mysql` | Table [`config_entries`](migrations/mysql_up.sql), which several servers can share. `create_table: true` creates it. |
 | `namespaces:` in the configuration | Defaults below everything else. Read-only. |
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -99,12 +100,13 @@ func (y *YAML) Set(_ context.Context, e Entry) error {
 		tag = secretTag
 	}
 	value := &yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: e.Value}
-	if i := find(doc, e.Key); i >= 0 {
-		old := doc.Content[i+1]
+	mapping := doc.Content[0]
+	if i := find(mapping, e.Key); i >= 0 {
+		old := mapping.Content[i+1]
 		value.LineComment, value.HeadComment, value.FootComment = old.LineComment, old.HeadComment, old.FootComment
-		doc.Content[i+1] = value
+		mapping.Content[i+1] = value
 	} else {
-		doc.Content = append(doc.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: e.Key}, value)
+		mapping.Content = append(mapping.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: e.Key}, value)
 	}
 	return y.write(e.Namespace, doc)
 }
@@ -116,11 +118,12 @@ func (y *YAML) Delete(_ context.Context, namespace, key string) error {
 	if err != nil {
 		return err
 	}
-	i := find(doc, key)
+	mapping := doc.Content[0]
+	i := find(mapping, key)
 	if i < 0 {
 		return ErrNotFound
 	}
-	doc.Content = slices.Delete(doc.Content, i, i+2)
+	mapping.Content = slices.Delete(mapping.Content, i, i+2)
 	return y.write(namespace, doc)
 }
 
@@ -128,14 +131,20 @@ func (y *YAML) path(namespace string) string {
 	return filepath.Join(y.dir, filepath.FromSlash(namespace)+".yaml")
 }
 
-// read returns the entries of a file and the mapping they came from.
+// document puts a mapping into a file that has none yet.
+func document(comment string) *yaml.Node {
+	return &yaml.Node{Kind: yaml.DocumentNode, HeadComment: comment, Content: []*yaml.Node{{Kind: yaml.MappingNode}}}
+}
+
+// read returns the entries of a file and the document they came from, which
+// always holds a mapping.
 func (y *YAML) read(namespace string) (map[string]Entry, *yaml.Node, error) {
 	if err := CheckNamespace(namespace); err != nil {
 		return nil, nil, err
 	}
 	f, err := os.Open(y.path(namespace))
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, &yaml.Node{Kind: yaml.MappingNode}, nil
+		return nil, document(""), nil
 	}
 	if err != nil {
 		return nil, nil, err
@@ -150,32 +159,40 @@ func (y *YAML) read(namespace string) (map[string]Entry, *yaml.Node, error) {
 		return nil, nil, err
 	}
 	var doc yaml.Node
-	if err := yaml.Unmarshal(data.Bytes(), &doc); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data.Bytes()))
+	if err := dec.Decode(&doc); err != nil && err != io.EOF {
 		return nil, nil, fmt.Errorf("%s: %w", f.Name(), err)
 	}
+	if err := dec.Decode(new(yaml.Node)); err != io.EOF {
+		return nil, nil, fmt.Errorf("%s: want one document, found something after ---", f.Name())
+	}
 	if doc.Kind == 0 { // empty, or nothing but comments
-		return nil, &yaml.Node{Kind: yaml.MappingNode}, nil
+		return nil, document(strings.TrimSpace(data.String())), nil
 	}
 	mapping := doc.Content[0]
 	list, err := ParseYAML(namespace, mapping)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", f.Name(), err)
 	}
+	if mapping.Kind != yaml.MappingNode { // null
+		doc.Content[0] = &yaml.Node{Kind: yaml.MappingNode}
+	}
+	inline(mapping)
 	entries := make(map[string]Entry, len(list))
 	for _, e := range list {
 		e.UpdatedAt = info.ModTime().UTC().Truncate(time.Second)
 		entries[e.Key] = e
 	}
-	return entries, mapping, nil
+	return entries, &doc, nil
 }
 
 // write replaces the file in one step, so that nobody reads half of it and a
 // crash leaves the old one.
-func (y *YAML) write(namespace string, mapping *yaml.Node) error {
+func (y *YAML) write(namespace string, doc *yaml.Node) error {
 	var data bytes.Buffer
 	enc := yaml.NewEncoder(&data)
 	enc.SetIndent(2)
-	if err := enc.Encode(mapping); err != nil {
+	if err := enc.Encode(doc); err != nil {
 		return err
 	}
 	target := y.path(namespace)
@@ -196,6 +213,21 @@ func (y *YAML) write(namespace string, mapping *yaml.Node) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), target)
+}
+
+// inline writes out aliases. Otherwise a change of the value they point to would
+// change them as well, or leave them pointing to nothing.
+func inline(mapping *yaml.Node) {
+	for i, n := range mapping.Content {
+		if n.Kind == yaml.AliasNode {
+			v := *n.Alias
+			v.HeadComment, v.LineComment, v.FootComment = n.HeadComment, n.LineComment, n.FootComment
+			mapping.Content[i] = &v
+		}
+	}
+	for _, n := range mapping.Content {
+		n.Anchor = ""
+	}
 }
 
 func find(mapping *yaml.Node, key string) int {
