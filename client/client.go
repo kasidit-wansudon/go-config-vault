@@ -41,6 +41,8 @@ type Client struct {
 	etag       string
 	freshUntil time.Time
 	live       bool // the watcher is connected, so the copy is current
+	failure    error
+	failedAt   time.Time
 	watches    []*watch
 
 	ctx      context.Context
@@ -140,6 +142,7 @@ func (c *Client) refresh(ctx context.Context) error {
 	if c.fresh() {
 		return nil
 	}
+	asked := time.Now()
 	select {
 	case c.loading <- struct{}{}:
 		defer func() { <-c.loading }()
@@ -149,6 +152,12 @@ func (c *Client) refresh(ctx context.Context) error {
 	if c.fresh() {
 		return nil
 	}
+	c.mu.Lock()
+	failure, failedAt := c.failure, c.failedAt
+	c.mu.Unlock()
+	if failure != nil && failedAt.After(asked) {
+		return failure // the one we waited for has just tried in vain, for us too
+	}
 	err := c.load(ctx, 0)
 	if err == nil {
 		return nil
@@ -156,6 +165,9 @@ func (c *Client) refresh(ctx context.Context) error {
 	c.onError(err)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if ctx.Err() == nil { // otherwise only this caller has given up
+		c.failure, c.failedAt = err, time.Now()
+	}
 	if c.entries == nil {
 		return err
 	}

@@ -70,15 +70,18 @@ func TestBadConfigsAreRefused(t *testing.T) {
 		"server: {auth_tokn: x}":                      "auth_tokn",
 		"server: {port: 0}":                           "no tokens",
 		"server: {auth_token: x, encryption_key: c2hvcnQ=}\nbackends: [{type: env, prefix: X}]": "want 32",
+		"server: {tokens: [{name: shop, token: y}]}":                                            "name its namespaces",
 		"server: {auth_token: x, tls_cert: a.pem}":                                              "tls_key",
 		"server: {auth_token: x}\nbackends: [{type: yaml, path: ./does-not-exist}]":             "backend 1 (yaml)",
 		"server: {auth_token: x}\nbackends: [{type: redis}]":                                    "want yaml, mysql or env",
 		"server: {auth_token: x}\nbackends: [{type: env}]":                                      "prefix",
 		"server: {auth_token: x}\nbackends: [{type: mysql, dsn: '${DSN_WITH_PASSWORD}'}]":       "cannot parse the DSN",
 		"server: {auth_token: x}\nnamespaces: {production: {a: b}}":                             "<app>/<environment>",
-		"server: {auth_token: x, tokens: [{name: admin, token: y}]}":                            "another one",
+		"server: {auth_token: x, tokens: [{name: admin, token: y, namespaces: [a/b]}]}":         "another one",
 	} {
-		err := run(t.Context(), write(t, text), slog.New(slog.DiscardHandler), nil)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second) // or an accepted one would run on
+		err := run(ctx, write(t, text), slog.New(slog.DiscardHandler), nil)
+		cancel()
 		if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "hunter2") {
 			t.Errorf("%s\n  error %v, want %q", text, err, want)
 		}

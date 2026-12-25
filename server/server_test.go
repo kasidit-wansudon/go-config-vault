@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kasidit-wansudon/go-config-vault/backend"
@@ -170,6 +172,28 @@ func TestSecretsAreMasked(t *testing.T) {
 	}
 }
 
+// slowReads lets another request in between reading and writing.
+type slowReads struct{ backend.Backend }
+
+func (s slowReads) Get(ctx context.Context, ns, key string) (backend.Entry, error) {
+	e, err := s.Backend.Get(ctx, ns, key)
+	time.Sleep(50 * time.Millisecond)
+	return e, err
+}
+
+func TestKeyMadeSecretStaysSecret(t *testing.T) {
+	f := setup(t)
+	f.backend = slowReads{f.store}
+	var wg sync.WaitGroup
+	wg.Go(func() { f.call("admin-token", "PUT", base+"/db_url", `{"value": "a"}`) })
+	time.Sleep(20 * time.Millisecond)
+	wg.Go(func() { f.call("admin-token", "PUT", base+"/db_url", `{"value": "b", "secret": true}`) })
+	wg.Wait()
+	if e, _ := f.store.Get(t.Context(), "shop/production", "db_url"); !e.Secret {
+		t.Error("a change that began earlier has made the key public again")
+	}
+}
+
 func TestInternalErrorsStayInTheLog(t *testing.T) {
 	f := setup(t)
 	file := filepath.Join(f.dir, "shop", "production.yaml")
@@ -195,6 +219,10 @@ func TestWait(t *testing.T) {
 		t.Errorf("nothing changed: %d after %v", w.Code, time.Since(start))
 	}
 
+	if w := f.call("shop-token", "GET", base, "", "If-None-Match", "W/"+tag); w.Code != 304 {
+		t.Errorf("tag that a compressing proxy has marked as weak: %d", w.Code)
+	}
+
 	file := filepath.Join(f.dir, "shop", "production.yaml")
 	for name, change := range map[string]func(){
 		"through the API": func() { f.call("admin-token", "PUT", base+"/db_url", `{"value": "api"}`) },
@@ -217,6 +245,36 @@ func TestWait(t *testing.T) {
 	}
 
 	f.mustBeIdle()
+}
+
+func TestWaitIsLimited(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setup(t)
+		tag := f.call("shop-token", "GET", base, "").Header().Get("ETag")
+		start := time.Now()
+		if w := f.call("shop-token", "GET", base+"?wait=24h", "", "If-None-Match", tag); w.Code != 304 || time.Since(start) != MaxWait {
+			t.Errorf("%d after %v, want 304 after %v", w.Code, time.Since(start), MaxWait)
+		}
+	})
+}
+
+type endless struct{ read int }
+
+func (e *endless) Read(p []byte) (int, error) {
+	n := copy(p, bytes.Repeat([]byte(" "), len(p)))
+	e.read += n
+	return n, nil
+}
+
+func TestEndlessBodyIsCutOff(t *testing.T) {
+	f := setup(t)
+	body := &endless{}
+	r := httptest.NewRequest("PUT", base+"/x", io.LimitReader(body, 64<<20))
+	r.Header.Set("Authorization", "Bearer admin-token")
+	w := httptest.NewRecorder()
+	if f.ServeHTTP(w, r); w.Code != 400 || body.read > 1<<20 {
+		t.Errorf("%d after reading %d bytes", w.Code, body.read)
+	}
 }
 
 func (f *fixture) mustBeIdle() {

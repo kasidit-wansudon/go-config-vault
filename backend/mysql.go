@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/kasidit-wansudon/go-config-vault/migrations"
@@ -21,11 +22,11 @@ func OpenMySQL(ctx context.Context, dsn string) (*MySQL, error) {
 	if err != nil {
 		return nil, errors.New("mysql: cannot parse the DSN") // the cause may quote the password
 	}
-	cfg.ParseTime = true
+	cfg.ParseTime, cfg.Loc = true, time.UTC
 	if cfg.Params == nil {
 		cfg.Params = make(map[string]string)
 	}
-	// DATETIME has no zone. The session has to agree with the driver, which reads UTC.
+	// DATETIME has no zone, so the session has to agree with the driver.
 	cfg.Params["time_zone"] = "'+00:00'"
 	connector, err := mysql.NewConnector(cfg)
 	if err != nil {

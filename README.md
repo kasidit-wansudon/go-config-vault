@@ -97,7 +97,7 @@ jwt_secret: !secret 9f2c7d
 
 - **Who sees them.** Only a token with `read_secrets: true`. All others, including
   the `auth_token` for administration, get `"value": "", "masked": true`. Give each
-  service its own token for its own namespaces.
+  service its own token for its own namespaces; one that names none is refused.
 - **At rest.** With `encryption_key` set, secrets written through the API are
   stored encrypted (AES-256-GCM), bound to their namespace and key: pasted
   somewhere else, they do not open. Secrets you type into a file yourself stay as they
@@ -144,8 +144,9 @@ no matter how many clients wait.
 
 - No history, no roll-back, no audit trail beyond the request log. Files in git
   give you that.
-- No leases, dynamic credentials or key rotation. To change `encryption_key`, write
-  the secrets again.
+- No leases, dynamic credentials or key rotation. After a change of
+  `encryption_key`, every encrypted secret has to be sent again with `"secret": true`;
+  until then its namespace answers with 500.
 - One process can write to a YAML directory. For several servers use MySQL.
 - Values are strings of up to 32 KiB.
 - After a dead connection a watching client may need up to 35 seconds to notice.

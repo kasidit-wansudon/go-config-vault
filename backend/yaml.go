@@ -189,10 +189,8 @@ func (y *YAML) read(namespace string) (map[string]Entry, *yaml.Node, error) {
 // write replaces the file in one step, so that nobody reads half of it and a
 // crash leaves the old one.
 func (y *YAML) write(namespace string, doc *yaml.Node) error {
-	var data bytes.Buffer
-	enc := yaml.NewEncoder(&data)
-	enc.SetIndent(2)
-	if err := enc.Encode(doc); err != nil {
+	data, err := encode(namespace, doc)
+	if err != nil {
 		return err
 	}
 	target := y.path(namespace)
@@ -208,11 +206,45 @@ func (y *YAML) write(namespace string, doc *yaml.Node) error {
 		return err
 	}
 	defer os.Remove(tmp.Name()) // fails once renamed
-	_, err = tmp.Write(data.Bytes())
+	_, err = tmp.Write(data)
 	if err = errors.Join(err, tmp.Chmod(mode), tmp.Sync(), tmp.Close()); err != nil {
 		return err
 	}
 	return os.Rename(tmp.Name(), target)
+}
+
+// encode reads its result again before anybody relies on it. The library writes
+// some texts of several lines in a form that it then refuses, for example when
+// the first line starts with a tab. In double quotes they are safe.
+func encode(namespace string, doc *yaml.Node) ([]byte, error) {
+	mapping := doc.Content[0]
+	want, err := ParseYAML(namespace, mapping)
+	if err != nil {
+		return nil, err
+	}
+	for _, quote := range []bool{false, true} {
+		if quote {
+			for _, n := range mapping.Content {
+				if strings.ContainsAny(n.Value, "\n\u0085\u2028\u2029") {
+					n.Style = yaml.DoubleQuotedStyle
+				}
+			}
+		}
+		var data bytes.Buffer
+		enc := yaml.NewEncoder(&data)
+		enc.SetIndent(2)
+		if err := enc.Encode(doc); err != nil {
+			return nil, err
+		}
+		var again yaml.Node
+		if yaml.Unmarshal(data.Bytes(), &again) != nil || len(again.Content) == 0 {
+			continue
+		}
+		if got, err := ParseYAML(namespace, again.Content[0]); err == nil && slices.Equal(got, want) {
+			return data.Bytes(), nil
+		}
+	}
+	return nil, fmt.Errorf("%w value: cannot be written as YAML", ErrInvalid)
 }
 
 // inline writes out aliases. Otherwise a change of the value they point to would

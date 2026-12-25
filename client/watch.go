@@ -49,6 +49,11 @@ func (c *Client) startWatching() {
 // poll keeps one request waiting at the server.
 func (c *Client) poll() {
 	defer c.done.Done()
+	defer func() { // after Close the copy ages again
+		c.mu.Lock()
+		c.live = false
+		c.mu.Unlock()
+	}()
 	backoff := minBackoff
 	for c.ctx.Err() == nil {
 		start := time.Now()

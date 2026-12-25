@@ -397,3 +397,47 @@ func TestOverRealHTTP(t *testing.T) {
 		t.Error("no news")
 	}
 }
+
+// A server that swallows requests: whoever starts a hundred readers should wait
+// for one of them, not for all in a row.
+func TestWaitingReadersShareAFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		requests := 0
+		c := NewClient("http://vault", WithNamespace(ns), WithHTTPClient(&http.Client{
+			Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+				requests++
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}),
+		}))
+		start := time.Now()
+		var wg sync.WaitGroup
+		for range 100 {
+			wg.Go(func() {
+				if _, err := c.Lookup(t.Context(), "db"); err == nil {
+					t.Error("no error")
+				}
+			})
+		}
+		wg.Wait()
+		if d := time.Since(start); d != requestTimeout || requests != 1 {
+			t.Errorf("%d requests in %v, want one in %v", requests, d, requestTimeout)
+		}
+		if c.Lookup(t.Context(), "db"); requests != 2 {
+			t.Errorf("%d requests: a later reader must try again", requests)
+		}
+	})
+}
+
+func TestCopyAgesAfterClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := newVault(t)
+		v.edit("db", "one")
+		c := v.client(WithWatch())
+		time.Sleep(time.Second)
+		c.Close()
+		v.edit("db", "two")
+		time.Sleep(time.Minute)
+		expect(t, c, "db", "two")
+	})
+}

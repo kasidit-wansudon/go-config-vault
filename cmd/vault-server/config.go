@@ -82,6 +82,11 @@ func readConfig(file string) (*config, error) {
 	if (c.Server.TLSCert == "") != (c.Server.TLSKey == "") {
 		return nil, fmt.Errorf("%s: tls_cert and tls_key belong together", file)
 	}
+	for _, t := range c.Server.Tokens {
+		if len(t.Namespaces) == 0 { // forgetting them must not mean all
+			return nil, fmt.Errorf(`%s: token %q: name its namespaces, or ["*/*"] for all`, file, t.Name)
+		}
+	}
 	return &c, nil
 }
 

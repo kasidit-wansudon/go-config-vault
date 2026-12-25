@@ -49,8 +49,10 @@ func run(ctx context.Context, file string, log *slog.Logger, ready chan<- string
 	srv := &http.Server{
 		Handler:           api,
 		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      server.MaxWait + 10*time.Second,
-		IdleTimeout:       2 * time.Minute,
+		// Reading includes waiting: a shorter limit would cut off the watchers.
+		ReadTimeout:  server.MaxWait + 10*time.Second,
+		WriteTimeout: server.MaxWait + 10*time.Second,
+		IdleTimeout:  2 * time.Minute,
 	}
 	srv.RegisterOnShutdown(api.Close) // or Shutdown would wait for the watchers
 

@@ -63,6 +63,7 @@ func TestContract(t *testing.T) {
 			values := map[string]string{
 				"number": "08080", "bool": "yes", "null": "null", "tilde": "~", "empty": "", "space": "  x ",
 				"lines": "a\nb\n\n", "crlf": "a\r\nb", "thai": "สวัสดี 🚲", "quote": `'"\`, "colon": "a: b # c",
+				"tab": "\ta\nb", "separator": "\t\u2028\n\u0085", "bell": "\a\n\ufeff",
 				"tag": "!secret x", "sql": "'; DROP TABLE config_entries; --", "case": "lower", "CASE": "upper",
 				"long": strings.Repeat("é", MaxValueSize/2),
 			}
@@ -197,6 +198,18 @@ zone: mx
 	}
 	if rest, _ := filepath.Glob(filepath.Join(filepath.Dir(file), ".tmp-*")); len(rest) > 0 {
 		t.Errorf("left behind: %v", rest)
+	}
+}
+
+// The rest of a file is written again too. This text of two lines can be typed
+// by hand, but the YAML library does not write it in a way it can read.
+func TestYAMLSurvivesTabs(t *testing.T) {
+	y, _ := yamlFile(t, "script: |2\n  \tone\n  two\n")
+	if err := y.Set(t.Context(), Entry{Namespace: "app/production", Key: "other", Value: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if e, err := y.Get(t.Context(), "app/production", "script"); err != nil || e.Value != "\tone\ntwo\n" {
+		t.Errorf("script = %q, %v", e.Value, err)
 	}
 }
 

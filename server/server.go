@@ -14,6 +14,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kasidit-wansudon/go-config-vault/backend"
@@ -60,6 +61,7 @@ type Server struct {
 	log     *slog.Logger
 	hub     *hub
 	mux     *http.ServeMux
+	putting sync.Mutex
 }
 
 func New(o Options) (*Server, error) {
@@ -289,6 +291,8 @@ func (s *Server) put(w http.ResponseWriter, r request) error {
 	if err := e.Check(); err != nil {
 		return err
 	}
+	s.putting.Lock() // or a key made secret between our reading and writing would be open again
+	defer s.putting.Unlock()
 	if in.Secret != nil {
 		e.Secret = *in.Secret
 	} else {
@@ -325,7 +329,8 @@ func (s *Server) list(w http.ResponseWriter, r request) error {
 			return fmt.Errorf("%w wait %s: want a duration such as 30s", backend.ErrInvalid, strconv.Quote(q))
 		}
 	}
-	known := r.Header.Get("If-None-Match")
+	// A proxy that compresses the answer marks the tag as weak.
+	known := strings.TrimPrefix(r.Header.Get("If-None-Match"), "W/")
 	var changes *subscription
 	timeout := time.NewTimer(min(wait, MaxWait))
 	defer timeout.Stop()
