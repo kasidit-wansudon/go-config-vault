@@ -1,15 +1,39 @@
 server:
+  # host: 127.0.0.1             # default: all interfaces
   port: 8080
-  auth_token: "change-me-in-production"
+  # tls_cert: server.crt
+  # tls_key: server.key
 
+  # ${NAME} is taken from the environment. The server does not start without it.
+  auth_token: "${VAULT_TOKEN}"  # may read and write everything, but not see secrets
+
+  # 32 bytes, base64: openssl rand -base64 32
+  # Without it, secrets are stored in plain text.
+  # encryption_key: "${VAULT_ENCRYPTION_KEY}"
+
+  tokens:
+    - name: app-production      # what a running service gets
+      token: "${APP_TOKEN}"
+      namespaces: ["app/production"]
+      read_secrets: true
+
+# The first backend that has a key wins. Changes go to the first that is not
+# read-only.
 backends:
-  - type: yaml
+  - type: env                   # read-only: CFG__APP__PRODUCTION__DATABASE_URL
+    prefix: CFG
+    secrets: ["*_secret", "*_password"]
+  - type: yaml                  # ./configs/app/production.yaml
     path: ./configs/
+  # - type: mysql
+  #   dsn: "${MYSQL_DSN}"       # user:password@tcp(host:3306)/dbname
+  #   create_table: true
 
+# Read-only defaults, below all backends.
 namespaces:
   app/production:
     database_url: "mysql://prod:3306/app"
     redis_url: "redis://prod-redis:6379"
-    jwt_secret: "MASKED"
+    jwt_secret: !secret "example-only"
   app/staging:
     database_url: "mysql://staging:3306/app"

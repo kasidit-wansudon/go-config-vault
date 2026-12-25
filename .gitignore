@@ -1,4 +1,5 @@
 /bin/
+/configs/
+/config.yaml
 *.exe
 vendor/
-configs/*.yaml
