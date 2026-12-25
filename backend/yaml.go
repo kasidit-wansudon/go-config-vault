@@ -1,0 +1,242 @@
+package backend
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+)
+
+const secretTag = "!secret"
+
+// YAML keeps each namespace in a file: app/production is <dir>/app/production.yaml,
+// a flat mapping. The tag !secret marks a secret:
+//
+//	database_url: mysql://db/app
+//	jwt_secret: !secret 9f2c
+//
+// Files may be edited while the server runs. Comments and order survive
+// changes made through Set and Delete.
+type YAML struct {
+	dir string
+	mu  sync.Mutex // one change at a time
+}
+
+func NewYAML(dir string) (*YAML, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", dir)
+	}
+	return &YAML{dir: dir}, nil
+}
+
+func (y *YAML) Get(_ context.Context, namespace, key string) (Entry, error) {
+	entries, _, err := y.read(namespace)
+	if err != nil {
+		return Entry{}, err
+	}
+	e, ok := entries[key]
+	if !ok {
+		return Entry{}, ErrNotFound
+	}
+	return e, nil
+}
+
+func (y *YAML) List(_ context.Context, namespace string) ([]Entry, error) {
+	entries, _, err := y.read(namespace)
+	return sorted(entries), err
+}
+
+func (y *YAML) Namespaces(context.Context) ([]string, error) {
+	files, err := filepath.Glob(filepath.Join(y.dir, "*", "*.yaml"))
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, f := range files {
+		rel, err := filepath.Rel(y.dir, f)
+		if err != nil {
+			return nil, err
+		}
+		ns := strings.TrimSuffix(filepath.ToSlash(rel), ".yaml")
+		if CheckNamespace(ns) != nil {
+			continue // somebody else's file
+		}
+		if entries, _, err := y.read(ns); err != nil {
+			return nil, err
+		} else if len(entries) > 0 {
+			names = append(names, ns)
+		}
+	}
+	slices.Sort(names)
+	return names, nil
+}
+
+func (y *YAML) Set(_ context.Context, e Entry) error {
+	if err := e.Check(); err != nil {
+		return err
+	}
+	y.mu.Lock()
+	defer y.mu.Unlock()
+	_, doc, err := y.read(e.Namespace)
+	if err != nil {
+		return err
+	}
+	tag := "!!str"
+	if e.Secret {
+		tag = secretTag
+	}
+	value := &yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: e.Value}
+	if i := find(doc, e.Key); i >= 0 {
+		old := doc.Content[i+1]
+		value.LineComment, value.HeadComment, value.FootComment = old.LineComment, old.HeadComment, old.FootComment
+		doc.Content[i+1] = value
+	} else {
+		doc.Content = append(doc.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: e.Key}, value)
+	}
+	return y.write(e.Namespace, doc)
+}
+
+func (y *YAML) Delete(_ context.Context, namespace, key string) error {
+	y.mu.Lock()
+	defer y.mu.Unlock()
+	_, doc, err := y.read(namespace)
+	if err != nil {
+		return err
+	}
+	i := find(doc, key)
+	if i < 0 {
+		return ErrNotFound
+	}
+	doc.Content = slices.Delete(doc.Content, i, i+2)
+	return y.write(namespace, doc)
+}
+
+func (y *YAML) path(namespace string) string {
+	return filepath.Join(y.dir, filepath.FromSlash(namespace)+".yaml")
+}
+
+// read returns the entries of a file and the mapping they came from.
+func (y *YAML) read(namespace string) (map[string]Entry, *yaml.Node, error) {
+	if err := CheckNamespace(namespace); err != nil {
+		return nil, nil, err
+	}
+	f, err := os.Open(y.path(namespace))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, &yaml.Node{Kind: yaml.MappingNode}, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	var data bytes.Buffer
+	if _, err := data.ReadFrom(f); err != nil {
+		return nil, nil, err
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data.Bytes(), &doc); err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", f.Name(), err)
+	}
+	if doc.Kind == 0 { // empty, or nothing but comments
+		return nil, &yaml.Node{Kind: yaml.MappingNode}, nil
+	}
+	mapping := doc.Content[0]
+	list, err := ParseYAML(namespace, mapping)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", f.Name(), err)
+	}
+	entries := make(map[string]Entry, len(list))
+	for _, e := range list {
+		e.UpdatedAt = info.ModTime().UTC().Truncate(time.Second)
+		entries[e.Key] = e
+	}
+	return entries, mapping, nil
+}
+
+// write replaces the file in one step, so that nobody reads half of it and a
+// crash leaves the old one.
+func (y *YAML) write(namespace string, mapping *yaml.Node) error {
+	var data bytes.Buffer
+	enc := yaml.NewEncoder(&data)
+	enc.SetIndent(2)
+	if err := enc.Encode(mapping); err != nil {
+		return err
+	}
+	target := y.path(namespace)
+	mode := fs.FileMode(0o600)
+	if info, err := os.Stat(target); err == nil {
+		mode = info.Mode().Perm()
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // fails once renamed
+	_, err = tmp.Write(data.Bytes())
+	if err = errors.Join(err, tmp.Chmod(mode), tmp.Sync(), tmp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), target)
+}
+
+func find(mapping *yaml.Node, key string) int {
+	for i := 0; i < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Value == key {
+			return i
+		}
+	}
+	return -1
+}
+
+// ParseYAML reads the entries of one namespace from a mapping of keys to scalars.
+func ParseYAML(namespace string, mapping *yaml.Node) ([]Entry, error) {
+	if mapping.Kind != yaml.MappingNode {
+		if mapping.Tag == "!!null" {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("line %d: want a mapping of keys to values", mapping.Line)
+	}
+	seen := make(map[string]bool)
+	var entries []Entry
+	for i := 0; i < len(mapping.Content); i += 2 {
+		k, v := mapping.Content[i], mapping.Content[i+1]
+		if v.Kind == yaml.AliasNode {
+			v = v.Alias
+		}
+		if v.Kind != yaml.ScalarNode {
+			return nil, fmt.Errorf("line %d: %s must be a single value, not a list or mapping", k.Line, k.Value)
+		}
+		if seen[k.Value] {
+			return nil, fmt.Errorf("line %d: %s appears twice", k.Line, k.Value)
+		}
+		seen[k.Value] = true
+		e := Entry{Namespace: namespace, Key: k.Value, Value: v.Value, Secret: v.Tag == secretTag}
+		if v.Tag == "!!null" {
+			e.Value = ""
+		}
+		if err := e.Check(); err != nil {
+			return nil, fmt.Errorf("line %d: %w", k.Line, err)
+		}
+		entries = append(entries, e)
+	}
+	return entries, nil
+}
