@@ -114,7 +114,7 @@ func TestCopyIsUsedUntilItExpires(t *testing.T) {
 		v.edit("db", "two")
 		time.Sleep(10*time.Second - 1)
 		expect(t, c, "db", "one")
-		time.Sleep(1)
+		time.Sleep(time.Nanosecond)
 		expect(t, c, "db", "two")
 	})
 }
@@ -325,6 +325,28 @@ func TestMissingETagDoesNotCauseABusyLoop(t *testing.T) {
 		if n := v.requests.Load(); n > 101 {
 			t.Errorf("%d requests in ten seconds", n)
 		}
+	})
+}
+
+// The first poll is still on its way back when a newer answer arrives.
+func TestOldAnswerDoesNotReplaceANewerOne(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := newVault(t)
+		v.edit("db", "one")
+		slowPolls := WithHTTPClient(&http.Client{Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+			resp, err := v.RoundTrip(r)
+			if r.URL.Query().Has("wait") {
+				time.Sleep(2 * time.Second)
+			}
+			return resp, err
+		})})
+		c := v.client(slowPolls, WithWatch())
+		defer c.Close()
+		time.Sleep(time.Second)
+		v.put("db", "two")
+		expect(t, c, "db", "two")
+		time.Sleep(1500 * time.Millisecond)
+		expect(t, c, "db", "two")
 	})
 }
 
