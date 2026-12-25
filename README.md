@@ -1,145 +1,168 @@
 # go-config-vault
 
-Centralized configuration server for Go services. Supports environment namespacing, secret masking, hot reload, and multiple backends.
+A small configuration server for a handful of Go services: values live in YAML
+files, MySQL or environment variables, services read them over HTTP and are told
+when one changes, and secrets are shown only to the tokens that need them.
 
-[![Go Version](https://img.shields.io/badge/Go-1.21+-blue)](https://golang.org)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+It is meant for one team that wants to stop copying `.env` files around. It is
+not a replacement for HashiCorp Vault; see [what it does not do](#what-it-does-not-do).
 
-## Features
+## Try it
 
-- Namespaced configs: `app/production/database_url`
-- Hot reload: services pick up changes without restart
-- Backends: YAML file, MySQL, environment variables
-- Secret masking: sensitive values hidden in logs and API
-- HTTP REST API: GET / SET / DELETE
-- Go client SDK with local cache + watch
-
-## Architecture
-
-```
-Config Server (HTTP :8080)
-    ├── Backends: YAML / MySQL / Env
-    ├── Watcher: inotify / poll (hot reload)
-    └── Client SDK
-            ├── Local cache (TTL)
-            └── Watch channel (notify on change)
-```
-
-## Installation
+Needs Go 1.26.
 
 ```bash
-# Server binary
-go install github.com/kasidit-wansudon/go-config-vault/cmd/vault-server@latest
-
-# Client SDK
-go get github.com/kasidit-wansudon/go-config-vault
+git clone https://github.com/kasidit-wansudon/go-config-vault && cd go-config-vault
+cp config.example.yaml config.yaml && mkdir configs
+export VAULT_TOKEN=$(openssl rand -hex 24) APP_TOKEN=$(openssl rand -hex 24)
+go run ./cmd/vault-server
 ```
 
-## Configuration File
+In a second terminal with the same two variables, watch a value as a service would:
 
-```yaml
-# config.yaml
-server:
-  port: 8080
-  auth_token: "your-secret-token"
-
-backends:
-  - type: yaml
-    path: ./configs/
-
-namespaces:
-  app/production:
-    database_url: "mysql://prod:3306/app"
-    redis_url: "redis://prod-redis:6379"
-    jwt_secret: "MASKED"         # marked as secret — never returned via API
-  app/staging:
-    database_url: "mysql://staging:3306/app"
+```bash
+VAULT_TOKEN=$APP_TOKEN go run ./examples/watch app/production database_url
 ```
 
-## Client SDK
+And change it in a third:
+
+```bash
+curl -X PUT localhost:8080/v1/config/app/production/database_url \
+     -H "Authorization: Bearer $VAULT_TOKEN" -d '{"value": "mysql://new:3306/app"}'
+```
+
+The watcher prints `changed mysql://new:3306/app` immediately. The new value is in
+`configs/app/production.yaml`; edit that file by hand and the watcher follows
+within two seconds.
+
+To install the server alone:
+`go install github.com/kasidit-wansudon/go-config-vault/cmd/vault-server@latest`,
+then `vault-server -config config.yaml`.
+
+## In a service
 
 ```go
+import vault "github.com/kasidit-wansudon/go-config-vault/client"
+
 client := vault.NewClient("http://vault-server:8080",
-    vault.WithNamespace("app/production"),
-    vault.WithAuthToken(os.Getenv("VAULT_TOKEN")),
-    vault.WithWatch(),       // enable hot reload
-    vault.WithCacheTTL(30*time.Second),
+	vault.WithNamespace("app/production"),
+	vault.WithAuthToken(os.Getenv("VAULT_TOKEN")),
+	vault.WithWatch(),
+	vault.WithErrorHandler(func(err error) { log.Print(err) }),
 )
+defer client.Close()
 
-// Get value
-dbURL := client.Get("database_url")
+dbURL := client.Get("database_url")            // "" if there is none
+key, err := client.Lookup(ctx, "jwt_secret")   // says why: ErrNotFound, ErrMasked, ...
 
-// Watch for changes
-client.Watch("database_url", func(newVal string) {
-    log.Printf("DB URL changed to: %s", newVal)
-    reconnectDB(newVal)
-})
+client.Watch("database_url", func(newVal string) { reconnectDB(newVal) })
 ```
+
+- The client holds a copy of its namespace, so `Get` is a map lookup. Without
+  watching, the copy is renewed after `WithCacheTTL` (30 seconds).
+- If the server is away, the last known values stay in use and the error handler
+  is told. A service that starts while the server is down gets an error from
+  `Lookup`, and its `Watch` callbacks run as soon as the values are known.
+- Callbacks run one after the other. When a value changes faster than its callback works,
+  steps in between are skipped, the last one never is. Deleting a key does not
+  run the callback, so `reconnectDB` is not called with an empty string.
+
+## Where values come from
+
+[config.example.yaml](config.example.yaml) shows every setting. Backends are a
+stack: the first that has a key wins, and changes go to the first that can be
+written.
+
+| Backend | |
+|---|---|
+| `env` | `CFG__APP__PRODUCTION__DATABASE_URL` is `database_url` in `app/production`. Read-only, read at start. |
+| `yaml` | One file per namespace, `configs/app/production.yaml`. Changes through the API keep comments and order. |
+| `mysql` | Table [`config_entries`](migrations/mysql_up.sql), which several servers can share. `create_table: true` creates it. |
+| `namespaces:` in the configuration | Defaults below everything else. Read-only. |
+
+If an environment variable fixes a key, changing it through the API is refused
+with 409 instead of having no effect. If a backend fails, requests fail: the
+server does not fall back to a default that is probably wrong.
+
+A namespace is always `<app>/<environment>`, in lower case.
+
+## Secrets
+
+In YAML a secret has a tag, over HTTP a flag, and for `env` you list patterns:
+
+```yaml
+database_url: mysql://db/app
+jwt_secret: !secret 9f2c7d
+```
+
+- **Who sees them.** Only a token with `read_secrets: true`. All others, including
+  the `auth_token` for administration, get `"value": "", "masked": true`. Give each
+  service its own token for its own namespaces.
+- **At rest.** With `encryption_key` set, secrets written through the API are
+  stored encrypted (AES-256-GCM), bound to their namespace and key: pasted
+  somewhere else, they do not open. Secrets you type into a file yourself stay as they
+  are until they are next written through the API.
+- **On the way.** Set `tls_cert` and `tls_key`, or put the server behind a proxy
+  that does TLS. Without either, tokens and secrets cross the network in the open.
+- Values and tokens do not appear in the server's log. A secret that is changed
+  without mentioning `"secret"` stays one.
 
 ## HTTP API
 
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/v1/config/{namespace}/{key}` | Get config value |
-| `PUT` | `/v1/config/{namespace}/{key}` | Set config value |
-| `DELETE` | `/v1/config/{namespace}/{key}` | Delete config key |
-| `GET` | `/v1/config/{namespace}` | List all keys in namespace |
-| `GET` | `/v1/namespaces` | List all namespaces |
-| `GET` | `/health` | Health check |
+All requests except `/health` need `Authorization: Bearer <token>`.
 
-### Response Format
+| | |
+|---|---|
+| `GET /v1/config/{app}/{env}/{key}` | One value |
+| `PUT /v1/config/{app}/{env}/{key}` | Set it: `{"value": "...", "secret": true}` |
+| `DELETE /v1/config/{app}/{env}/{key}` | 204, or 404 if there was nothing |
+| `GET /v1/config/{app}/{env}` | All values: `{"namespace": "...", "entries": [...]}` with an `ETag` |
+| `GET /v1/config/{app}/{env}?wait=30s` | With the last `ETag` in `If-None-Match`: answers when something changes, or 304 after at most a minute |
+| `GET /v1/namespaces` | Those the token may see |
+| `GET /health` | 503 if a backend cannot be read |
 
 ```json
 {
   "namespace": "app/production",
   "key": "database_url",
   "value": "mysql://prod:3306/app",
+  "secret": false,
   "masked": false,
-  "updated_at": "2026-04-11T10:00:00Z"
+  "updated_at": "2026-12-25T10:00:00Z"
 }
 ```
 
-## Database Schema (MySQL backend)
+`updated_at` is the time of the file for `yaml` and missing for read-only values;
+only `mysql` remembers `updated_by`, the name of the token.
 
-```sql
-CREATE TABLE config_entries (
-    id           INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    namespace    VARCHAR(200)  NOT NULL,
-    config_key   VARCHAR(200)  NOT NULL,
-    config_value TEXT          NOT NULL,
-    is_secret    TINYINT(1)    NOT NULL DEFAULT 0,
-    updated_by   VARCHAR(100),
-    created_at   DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at   DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-    UNIQUE KEY uq_namespace_key (namespace, config_key),
-    INDEX idx_namespace (namespace)
-) ENGINE=InnoDB;
+Watching is that `wait` request, repeated. Any HTTP client can do it. Changes
+made through the same server are answered at once. For files and for other servers on the
+same MySQL table, the server looks every `poll_interval` (2s), once per namespace
+no matter how many clients wait.
+
+## What it does not do
+
+- No history, no roll-back, no audit trail beyond the request log. Files in git
+  give you that.
+- No leases, dynamic credentials or key rotation. To change `encryption_key`, write
+  the secrets again.
+- One process can write to a YAML directory. For several servers use MySQL.
+- Values are strings of up to 32 KiB.
+- After a dead connection a watching client may need up to 35 seconds to notice.
+
+## Tests
+
+```bash
+go test -race ./...
 ```
 
-## Project Structure
+The same contract tests run against every writable backend. MySQL is included
+when you name an empty database (the table is wiped); it was last run against MySQL 9.6:
 
+```bash
+VAULT_TEST_MYSQL_DSN='root@tcp(127.0.0.1:3306)/vault_test' go test ./backend
 ```
-go-config-vault/
-├── cmd/vault-server/main.go    # Standalone server binary
-├── server/
-│   ├── server.go               # HTTP server setup
-│   └── handler.go              # REST handlers
-├── backend/
-│   ├── interface.go
-│   ├── yaml.go
-│   ├── mysql.go
-│   └── env.go
-├── client/
-│   ├── client.go               # Client SDK
-│   └── watch.go                # Hot-reload watcher
-└── migrations/mysql_up.sql
-```
-
-## Related Projects
-
-- [deploy-kit](https://github.com/kasidit-wansudon/deploy-kit) — reads deploy config
-- [oak-cli](https://github.com/kasidit-wansudon/oak-cli) — `oak config get/set`
 
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE).
